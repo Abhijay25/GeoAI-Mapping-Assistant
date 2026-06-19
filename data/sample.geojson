@@ -1,0 +1,45 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    { "type": "Feature", "properties": { "name": "Marina Bay Sands", "category": "landmark" }, "geometry": { "type": "Point", "coordinates": [103.8607, 1.2834] } },
+    { "type": "Feature", "properties": { "name": "Merlion Park", "category": "landmark" }, "geometry": { "type": "Point", "coordinates": [103.8545, 1.2868] } },
+    { "type": "Feature", "properties": { "name": "Gardens by the Bay", "category": "park" }, "geometry": { "type": "Point", "coordinates": [103.8636, 1.2816] } },
+    { "type": "Feature", "properties": { "name": "Singapore Flyer", "category": "landmark" }, "geometry": { "type": "Point", "coordinates": [103.8631, 1.2893] } },
+    { "type": "Feature", "properties": { "name": "Esplanade", "category": "landmark" }, "geometry": { "type": "Point", "coordinates": [103.8557, 1.2899] } },
+    { "type": "Feature", "properties": { "name": "Botanic Gardens", "category": "park" }, "geometry": { "type": "Point", "coordinates": [103.8159, 1.3138] } },
+    { "type": "Feature", "properties": { "name": "Universal Studios Sentosa", "category": "attraction" }, "geometry": { "type": "Point", "coordinates": [103.8238, 1.2540] } },
+    { "type": "Feature", "properties": { "name": "Changi Airport", "category": "transport" }, "geometry": { "type": "Point", "coordinates": [103.9915, 1.3644] } },
+    {
+      "type": "Feature",
+      "properties": { "name": "Downtown Core", "category": "zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[103.8470, 1.2760], [103.8700, 1.2760], [103.8700, 1.2940], [103.8470, 1.2940], [103.8470, 1.2760]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Sentosa Island", "category": "zone" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[103.8100, 1.2470], [103.8400, 1.2470], [103.8400, 1.2620], [103.8100, 1.2620], [103.8100, 1.2470]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "East Coast route", "category": "route" },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[103.8650, 1.2870], [103.9000, 1.3000], [103.9300, 1.3100], [103.9550, 1.3050], [103.9750, 1.3200]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "North-South corridor", "category": "route" },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[103.8514, 1.2839], [103.8400, 1.3100], [103.8480, 1.3508], [103.8200, 1.3900], [103.7865, 1.4382]]
+      }
+    }
+  ]
+}
