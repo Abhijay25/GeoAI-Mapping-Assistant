@@ -1,0 +1,49 @@
+# Project Map — where things live
+
+Keep this current. Avoids re-exploring the repo each task.
+
+## Frontend (app/, components/)
+- app/page.tsx              — main layout: map + chat panel side-by-side
+- app/layout.tsx            — root layout, fonts, globals
+- app/globals.css           — tailwind + maplibre css
+- components/map-view.tsx   — DeckGL over MapLibre basemap; persistent buffer layer (palette by
+                              bufferIndex) + dataset/result/selection layers; click-select
+- components/chat-panel.tsx — chat UI via @ai-sdk/react useChat; sends selection + datasetId
+- components/upload-dropzone.tsx — drag/drop GeoJSON -> POST /api/dataset
+
+## API routes (app/api/) — Node runtime, server-only
+- app/api/chat/route.ts     — AI SDK streamText + tools; tools call lib/geo/operations
+- app/api/dataset/route.ts  — POST GeoJSON ingestion (shared loader) + GET current features
+
+## Geo core (lib/geo/)
+- lib/geo/duckdb.ts       — singleton DuckDB connection, load spatial once, ST_Read ingestion
+- lib/geo/operations.ts   — within-distance, buffer, nearest-neighbors, point-in-polygon,
+                            findNearbyPlaces (Overpass POIs -> temp table -> nearest-edge rank),
+                            distanceBetween (ST_Distance, two features), resolveFeatureQuery
+                            (name/abbrev/acronym match + ambiguity rule: <=2 apply, >2 ask)
+- lib/geo/overpass.ts     — Overpass (OSM) API client + category->OSM-tag mapping (server-only)
+- lib/geo/sql.ts          — PURE SQL string builders (unit-tested, no DB); incl. nearbyPlacesSql
+                            (nearest-edge, point/line ref) + placesWithinSql (ST_Within, area ref)
+                            + resolveRefMetaFromIdsSql (centroid/area/cover_m for area-vs-point
+                            dispatch) + refGeomFrom{Ids,Point}Expr
+- lib/geo/bbox.ts         — bbox compute + DeckGL fitBounds helpers
+
+## LLM (lib/llm/)
+- lib/llm/model.ts        — env-driven provider (ollama | openai | mock)
+- lib/llm/mock-model.ts   — deterministic offline tool-router (LLM_PROVIDER=mock); demo/verify
+                            without a key, stands in for a competent model
+- lib/llm/tools.ts        — zod tool defs (snake_case names: find_features_within_distance,
+                            create_buffer, find_nearest_features, measure_distance_between_features,
+                            find_real_world_places, find_points_inside_area). resolveRef:
+                            featureIds > featureName (via resolveFeatureQuery) > coords > selection
+- lib/llm/prompt.ts       — system prompt; multi-call + per-feature rules, name-resolution rules
+
+## Shared
+- lib/types.ts            — GeoJSON / operation / dataset types
+
+## Data
+- data/sample.geojson     — Singapore sample (point + polygon + linestring)
+- data/generate-sample.ts — (optional) build/trim the sample
+
+## Tests
+- lib/geo/*.test.ts       — vitest unit tests for sql.ts / operations.ts

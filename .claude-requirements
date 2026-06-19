@@ -1,0 +1,190 @@
+# Requirements & Decisions Log
+
+Cross-session memory of decisions, rationale, and prompt-engineering iterations.
+
+## Core decisions (locked during planning)
+
+- **DuckDB host**: server-side in Next.js Node API routes (spatial reliable on native Node;
+  single deploy; co-located with server-side LLM call). Not WASM, not separate Python service.
+- **LLM**: provider-agnostic via Vercel AI SDK. Default local `qwen2.5:3b` (Ollama,
+  OpenAI-compatible endpoint); env-swap to `gpt-4.1-mini`. One env var (`LLM_PROVIDER`).
+- **LLM -> ops**: structured tool-calling (typed tools, we build SQL). Chosen over free-form
+  SQL because the weak local model can't be trusted to write safe/correct spatial SQL.
+- **Data**: ingest arbitrary real-world GeoJSON (upload UI + POST endpoint, shared loader);
+  ship a real Singapore sample preloaded. CRS assumed EPSG:4326. Pragmatic size cap (~5MB).
+- **Reference resolution**: click-select on map AND name/coords in chat. Client sends
+  `selectedFeatureIds`; tools accept those OR explicit lat/lng/name.
+- **Viewport**: bbox from file coords -> fitBounds. MapLibre vector tiles give automatic LOD.
+
+## Geospatial edge cases (must handle)
+
+- Distance/buffer CRS: degrees != meters. Use `ST_Distance_Sphere` (meters). Buffer in metric
+  space (project or cos(lat)-adjusted degrees); document approximation + limits HERE when built.
+- Mixed geometry types (point+polygon+line) in one FeatureCollection.
+- Empty result sets -> valid empty FeatureCollection + clear summary.
+- **Query range exceeds dataset coverage**: compare requested radius/extent vs dataset bbox;
+  return in-coverage results WITH an explicit caveat in the summary. Never present partial as complete.
+- Selection vs explicit coords conflict -> precedence rule (selection wins if both? TBD when built).
+- Oversized / malformed / non-4326 upload -> reject with clear message.
+- Ambiguous NL with no selection -> model asks for clarification.
+
+## Geospatial implementation (resolved during build)
+
+- **Distance**: `ST_Distance_Sphere(ST_Centroid(geom), ST_Point(lng,lat))` (meters). Centroid
+  is exact for points; for polygons/lines it's an approximation (distance to centroid, not to
+  nearest edge). Acceptable for the MVP demo, which is point-centric.
+- **Buffer**: project to EPSG:3857, `ST_Buffer` in meters, project back to 4326
+  (`ST_Transform(..., always_xy := true)`), with a per-feature `/ cos(lat)` correction so the
+  radius is near-true ground distance. Accurate at low/mid latitudes (Singapore ~1.3°N);
+  degrades toward the poles — documented limitation, fine for the sample.
+- **Coverage caveat**: `queryExceedsCoverage` (lib/geo/bbox.ts) compares the requested radius
+  against the distance from the center to the nearest dataset-bbox edge; returns a caveat string
+  surfaced in `OperationResult.coverageCaveat`. NN caveats when fewer features exist than `k`.
+- Verified working in this DuckDB spatial build: `ST_Union_Agg`, `ST_Transform`/`always_xy`,
+  `ST_Buffer`, `ST_Within`, `json_extract_string`.
+- **id-list injection safety**: integer ids inlined via `idList()` (drops non-integers); all
+  scalars via `num()` (rejects non-finite); name lookups use bound params. No free-text in SQL.
+
+## Prompt engineering notes
+
+Approach (lib/llm/prompt.ts + lib/llm/tools.ts):
+- **One tool per operation**, narrow zod schemas. Weak models pick better from a small,
+  well-described tool set than from one do-everything tool.
+- **Units stated once** ("All distances are in KILOMETERS") — stops the model inventing meters.
+- **Explicit reference-resolution order** (named feature > coords > current selection) and an
+  explicit rule that "this/these/selected/here" means the current selection — so the tool is
+  called WITHOUT coords/name and reads the selection injected per-request.
+- **Live selection injected** into the system prompt each request so the model knows what's chosen.
+- **Refuse-to-guess rule**: with no selection and no location, ask the user instead of inventing
+  coordinates (verified: model asks for clarification rather than hallucinating).
+
+What the weak local model (qwen2.5:3b) struggled with, and fixes:
+- Emitted numbers as strings and occasionally put coordinates in the wrong field. Fix:
+  `z.coerce.number()` for radiusKm/k/lng/lat and `z.coerce.string()` for featureName, plus an
+  explicit prompt rule "put coordinates in lng/lat, NEVER in featureName".
+- Non-deterministic: the same query sometimes calls the tool cleanly, sometimes fumbles args.
+  Selection-based phrasing ("within Xkm of these") was the most reliable path; coordinate
+  phrasing the least. Swapping to gpt-4.1-mini (LLM_PROVIDER=openai) removes most of this.
+- Invalid tool args surface as a structured error the model can retry against (AI SDK behavior),
+  which is why we keep schemas forgiving rather than strict.
+
+## Build gotchas (resolved)
+
+- **DuckDB native addon + Next bundler**: Turbopack (Next 16 default) statically traces the
+  platform-conditional `require()`s inside `@duckdb/node-bindings` and fails on the other-OS
+  subpackages. Fix: `serverExternalPackages: ["@duckdb/node-api","@duckdb/node-bindings"]` in
+  next.config.ts **and** run dev/build with webpack (`next dev --webpack`). Turbopack alone did
+  not externalize it. `build` may need `--webpack` too if it ever fails the same way.
+- **Empty `features` table**: created at connection init (`CREATE TABLE IF NOT EXISTS`) so
+  summary/feature queries work before any dataset is loaded.
+- **DuckDB connection is cached on `globalThis`** and survives HMR — restart the dev server to
+  pick up changes to connection init.
+
+## Overpass / nearby places (lib/geo/overpass.ts + findNearbyPlaces)
+
+- **Real-world POIs** fetched from OSM Overpass API (`OVERPASS_URL`, default public
+  endpoint). Bounded `around:radius` query (default 10km, model-overridable), `out center`
+  collapses ways/relations to a single point so every result is uniform.
+- **Category -> OSM tag** via a curated `OSM_CATEGORY_TAGS` map + alias table in overpass.ts;
+  unknown category falls back to `["name"]` (broad). LLM extracts the free-form category.
+- **DuckDB combines both sources**: POIs go into a `CREATE OR REPLACE TEMP TABLE overpass_pois`
+  (names bound via prepared stmt, never interpolated); the reference geometry comes from the
+  loaded `features` table (or an ST_Point). `nearbyPlacesSql` ranks POIs by **nearest-edge**
+  distance: `ST_Distance` in EPSG:3857 with the same `* cos(radians(centerLat))` correction the
+  buffer uses (accurate near the equator; documented limitation). Returns closest k as GeoJSON
+  points with `properties.kind = "nearby"`, `source = "osm"`, `distanceKm`.
+- **No coverage caveat** for nearby (Overpass is real-world, not bounded by the dataset). Empty
+  Overpass result -> empty FC + "try a larger radius / different category" summary.
+- **Boundary errors** (timeout via AbortController, 429, non-2xx, malformed JSON) -> `OverpassError`.
+
+## Persistent buffers (frontend)
+
+- Buffers **persist and accumulate** in their own `buffers` state slot (app/page.tsx), separate
+  from the transient per-query `result`. chat-panel routes a tool result to `onBuffer` when its
+  features are `kind:"buffer"`, else `onResult`. map-view renders a dedicated translucent buffer
+  GeoJsonLayer beneath everything, colored by a `bufferIndex`-cycled palette so stacked buffers
+  differ. OSM `nearby` pins render violet in the result layer to read distinctly.
+- **Deferred** (later layer-management work): per-prompt result pinning, per-pin unique colors,
+  a sidebar layer list with remove/visibility, and how a result shared between two prompts looks.
+  Buffers currently have no removal UI (clear by reloading the dataset).
+
+## Testing feedback fixes (qwen demo, root causes)
+
+- **Root cause of bad results = qwen2.5:3b**, not the backend. Verified by replaying the
+  exact prompts through a deterministic mock model: buffer/within/nearby all produce correct
+  Singapore data and render correctly (buffer circle confirmed on the map via DevTools).
+  The "Australia, 0.5km" bug = qwen passed a hallucinated point as the reference (a point ref
+  is used as BOTH the Overpass center and the distance origin, so it looked self-consistent).
+- **Mock provider** (`LLM_PROVIDER=mock`, lib/llm/mock-model.ts): rule-based router standing in
+  for a competent model. Never passes coords unless the user states them; routes by keywords.
+  Use to demo/verify offline. Real demo: add `@ai-sdk/anthropic` + `LLM_PROVIDER=anthropic` (TODO).
+- **Category/cuisine + multi-category** (lib/geo/overpass.ts `buildOverpassQuery`): a cuisine
+  adjective ("italian restaurant") intersects `[amenity~restaurant][cuisine~"italian",i]`;
+  "a or b" = UNION (separate clauses), "a and b" = INTERSECTION (filters chained on one element).
+  Fixes "italian gave non-restaurants" (was falling back to `["name"]`).
+- **Coord guard** (lib/llm/tools.ts `coordsArePlausible`): if the model supplies coords far
+  outside the dataset bbox (expanded by one span) AND a selection exists, use the selection.
+- **Pin visibility**: result/nearby pins enlarged + brightened (emerald within-distance, violet
+  OSM nearby) so results read clearly over the dark basemap.
+- Known: buffers/results have no removal UI yet (deferred layer-management work).
+
+## Phase 2b fixes (qwen live test — UX + area semantics)
+
+Provider during the failing test was `ollama`/qwen2.5:3b (not mock). Fixes are model-independent:
+- **Area vs. point dispatch** (operations.findNearbyPlaces + sql.resolveRefMetaFromIdsSql /
+  placesWithinSql): a POLYGON reference is an AREA query → return POIs **contained** in it via
+  `ST_Within`, no distance ranking (every inside POI was reading ~0 km). Overpass `around` is
+  sized to cover the polygon (centroid→bbox-corner `cover_m` ×1.15, min 500 m). Point/line refs
+  keep nearest-edge ranking. `area = ST_Area(geom 4326) > 1e-12` is the polygon test. Verified
+  the SQL against the live DuckDB spatial build (ST_XMax/ST_YMax/ST_Distance_Sphere/ST_Within OK).
+- **No 2nd model call** (api/chat/route.ts): `stopWhen: stepCountIs(1)` — stop after the tool
+  runs; the client renders its own result card (summary + list). Removes the slow second qwen
+  generation that caused the long post-result "Thinking…" hang and the perceived non-streaming.
+- **Clickable/hover info** (map-view): result layer `pickable: true` + multi-line tooltip
+  (name / category / distance).
+- **Result formatting** (chat-panel): MessageBubble renders a numbered list of result features
+  (name + distance) from the tool result, deterministic regardless of model output.
+- **Buffer opacity** (map-view): BUFFER_PALETTE fill alpha 45 → 25.
+- **Buffer edit not stack** (operations.toBufferFC + page.addBuffer): each buffer carries a
+  `refKey` (`feat:<id>` for feature refs, `pt:<lng>,<lat>` for point refs); a new buffer with a
+  matching refKey REPLACES the old one, so "make it 7km" edits the existing buffer.
+- **Cuisine/qualifier drop** (prompt.ts): qwen dropped "italian" from "italian restaurant".
+  Added prompt rules to keep the qualifier in `category` and to use findNearbyPlaces for
+  "within <selected area>". Helps capable models (Claude tomorrow); qwen still unreliable.
+
+## Phase 2c — AI-driven resolution + tool overhaul (backbone)
+
+Decisions: keep click-select as a FALLBACK (not removed); do the backbone this round, defer
+bug-class items to next round.
+- **Prompt-driven location resolution** (operations.resolveFeatureQuery): the AI passes the
+  user's phrase in `featureName`; backend expands abbreviations (NAME_ABBREVIATIONS: USS, MBS,
+  CBD, ECP, SBG, GBTB…), matches by name fragment ("garden" → any garden), falls back to acronym
+  initials. Ambiguity rule: 0 → "not found"; 1–2 → resolve (apply both); >2 → throw a
+  clarification error listing candidates (surfaced in chat). resolveRef precedence now:
+  featureIds > featureName(resolve) > coords > selection.
+- **Distance tool** (#2): measure_distance_between_features → operations.distanceBetween →
+  sql.distanceBetweenSql (ST_Distance in metric + cos-lat at midpoint, /1000). Returns a
+  `kind:"distance"` LineString between the two centroids + summary. Verified live (3.84 km).
+  The line renders HIGHLIGHTED (bright yellow DISTANCE_LINE, width 5) in the transient result
+  layer; for two points the centroids are the points themselves. Transient: chat-panel.submit
+  now clears `result` up front, so the line is removed on the NEXT prompt even if that prompt
+  only yields a buffer/error (not just when a new result replaces it).
+- **Per-feature commands** (#3): create_buffer is single-feature; prompt instructs ONE call per
+  feature with its own radiusKm. Chat-panel now applies EVERY new tool result (keyed by
+  toolCallId), so parallel buffers all render (was: latest-only). Buffers still replace by refKey.
+- **Tool rename** (#10): snake_case, action-first names for small models. Cascaded to prompt.ts
+  and mock-model.ts routeToTool.
+- **Context prune** (#8): chat route uses messages.slice(-3).
+- **Output scrub** (#9): chat-panel cleanText() strips leaked tool-call JSON / function tags /
+  "assistant:" prefixes from model prose; tool errors (incl. disambiguation) now render in chat.
+- **Selection labels** carry geometry type now ("Name [Polygon]") so the model can target the
+  right feature.
+
+Deferred to next round (bug-class): #5 ollama prompt-template mismatch, #11 partial-vs-full
+containment (ST_Intersects vs ST_Contains), #12 contains-without-buffer, #13 per-feature radius
+bleak (one feature got summed radius), #14 sub-0.25km buffers return nothing.
+
+## Open questions / TODO
+- Confirm AI SDK v6 tool-calling + useChat API via context7 before wiring chat.
+- Decide buffer implementation (ST_Transform to metric CRS vs cos-lat degree approx) after
+  testing what the DuckDB spatial build supports.
