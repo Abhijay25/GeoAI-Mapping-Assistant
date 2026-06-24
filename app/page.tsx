@@ -1,10 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import type { FeatureCollection, Geometry } from "geojson";
 import { MapView } from "@/components/map-view";
 import { UploadDropzone } from "@/components/upload-dropzone";
 import { ChatPanel } from "@/components/chat-panel";
+import { GeometryFilter } from "@/components/geometry-filter";
+import { geometryClassOf, GEOMETRY_CLASSES, type GeometryClass } from "@/lib/geo/geometry-filter";
 import type { Bbox, DatasetResponse, DatasetSummary, FeatureProperties } from "@/lib/types";
 
 const EMPTY: FeatureCollection<Geometry, FeatureProperties> = {
@@ -23,6 +25,14 @@ export default function Home() {
   // Buffers persist across queries (transient results live in `result`). Each
   // buffer gets an incrementing `bufferIndex` so the map can color them apart.
   const [buffers, setBuffers] = useState<FeatureCollection<Geometry, FeatureProperties>>(EMPTY);
+  // Active geometry-type filter (Points/Lines/Polygons). Empty = show everything.
+  const [activeClasses, setActiveClasses] = useState<GeometryClass[]>([]);
+
+  const toggleClass = useCallback((cls: GeometryClass) => {
+    setActiveClasses((cur) =>
+      cur.includes(cls) ? cur.filter((c) => c !== cls) : [...cur, cls],
+    );
+  }, []);
 
   const applyDataset = useCallback((data: DatasetResponse) => {
     setDataset(data.geojson);
@@ -31,6 +41,7 @@ export default function Home() {
     setSelectedIds([]);
     setResult(null);
     setBuffers(EMPTY);
+    setActiveClasses([]);
   }, []);
 
   const addBuffer = useCallback(
@@ -68,8 +79,32 @@ export default function Home() {
     );
   }, []);
 
-  const selectedLabels = dataset.features
-    .filter((f) => typeof f.id === "number" && selectedIds.includes(f.id))
+  // The active filter scopes BOTH the map display and what chat can query, so the
+  // visible set is the single working set. None/all selected = everything.
+  const visibleDataset = useMemo(() => {
+    if (activeClasses.length === 0 || activeClasses.length === GEOMETRY_CLASSES.length) {
+      return dataset;
+    }
+    const features = dataset.features.filter((f) => {
+      const cls = geometryClassOf(f.geometry?.type);
+      return cls !== null && activeClasses.includes(cls);
+    });
+    return { type: "FeatureCollection" as const, features };
+  }, [dataset, activeClasses]);
+
+  // Selections of now-hidden features are dropped from what chat sees, so prompts
+  // never act on a feature the user can't see.
+  const visibleSelectedIds = useMemo(() => {
+    const visible = new Set(
+      visibleDataset.features
+        .map((f) => f.id)
+        .filter((id): id is number => typeof id === "number"),
+    );
+    return selectedIds.filter((id) => visible.has(id));
+  }, [visibleDataset, selectedIds]);
+
+  const selectedLabels = visibleDataset.features
+    .filter((f) => typeof f.id === "number" && visibleSelectedIds.includes(f.id))
     .map((f) => {
       const name = (f.properties?.name as string) ?? `#${f.id}`;
       return `${name} [${f.geometry?.type ?? "?"}]`;
@@ -78,8 +113,9 @@ export default function Home() {
   return (
     <main className="flex h-full">
       <section className="relative flex-1">
+        <GeometryFilter active={activeClasses} onToggle={toggleClass} />
         <MapView
-          dataset={dataset}
+          dataset={visibleDataset}
           datasetBbox={bbox}
           selectedIds={selectedIds}
           onToggleSelect={toggleSelect}
@@ -127,8 +163,9 @@ export default function Home() {
         </div>
 
         <ChatPanel
-          selectedIds={selectedIds}
+          selectedIds={visibleSelectedIds}
           selectedLabels={selectedLabels}
+          visibleClasses={activeClasses}
           onResult={setResult}
           onBuffer={addBuffer}
         />

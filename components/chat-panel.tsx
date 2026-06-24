@@ -9,6 +9,8 @@ import type { FeatureProperties, OperationResult } from "@/lib/types";
 interface ChatPanelProps {
   selectedIds: number[];
   selectedLabels: string[];
+  /** Active map filter (Points/Lines/Polygons) — scopes queries server-side. */
+  visibleClasses: string[];
   /** Transient result (pins/polygons) — replaced each query. */
   onResult: (geojson: FeatureCollection<Geometry, FeatureProperties>) => void;
   /** Buffer overlay — persisted/accumulated across queries. */
@@ -71,6 +73,7 @@ function cleanText(text: string): string {
 export function ChatPanel({
   selectedIds,
   selectedLabels,
+  visibleClasses,
   onResult,
   onBuffer,
 }: ChatPanelProps) {
@@ -106,7 +109,10 @@ export function ChatPanel({
     // Clear the previous transient result (e.g. a distance line) up front, so it
     // disappears on the next prompt even if that prompt only yields a buffer.
     onResult({ type: "FeatureCollection", features: [] });
-    void sendMessage({ text: trimmed }, { body: { selectedIds, selectedLabels } });
+    void sendMessage(
+      { text: trimmed },
+      { body: { selectedIds, selectedLabels, visibleClasses } },
+    );
     setInput("");
   };
 
@@ -194,7 +200,13 @@ function MessageBubble({ message }: { message: UIMessage }) {
                   .map((f) => f.properties)
                   .filter(
                     (p): p is FeatureProperties =>
-                      !!p && p.kind !== "buffer" && p.kind !== "distance" && typeof p.name === "string",
+                      !!p &&
+                      p.kind !== "buffer" &&
+                      p.kind !== "distance" &&
+                      // OSM "nearby" places are shown as clickable pins on the map,
+                      // not duplicated as a list in chat.
+                      p.kind !== "nearby" &&
+                      typeof p.name === "string",
                   )
                   .slice(0, 10);
                 return items.length > 0 ? (
