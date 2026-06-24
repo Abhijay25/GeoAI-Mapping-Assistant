@@ -27,6 +27,22 @@ export function idList(ids: readonly number[]): string {
   return ints.length ? ints.join(", ") : "NULL";
 }
 
+/**
+ * Predicate restricting rows to the given geometry `kind` literals, or `null` for
+ * no constraint. `kinds` come from the geometry-filter allowlist (never user
+ * free-text), so the literals are safe to single-quote inline. An empty `kinds`
+ * array is an impossible filter → `FALSE` (matches nothing).
+ */
+export function kindPredicate(
+  kinds: readonly string[] | undefined,
+  alias = "",
+): string | null {
+  if (kinds === undefined) return null;
+  const p = alias ? `${alias}.` : "";
+  if (kinds.length === 0) return "FALSE";
+  return `${p}kind IN (${kinds.map((k) => `'${k}'`).join(", ")})`;
+}
+
 /** Resolve a set of feature ids to a single center point (centroid of their union). */
 export function resolveCenterFromIdsSql(ids: readonly number[]): string {
   return `SELECT ST_X(c) AS lng, ST_Y(c) AS lat
@@ -63,12 +79,16 @@ export function withinDistanceSql(
   lat: number,
   meters: number,
   excludeIds: readonly number[] = [],
+  kinds?: readonly string[],
 ): string {
   const dist = `ST_Distance_Sphere(ST_Centroid(geom), ST_Point(${num(lng)}, ${num(lat)}))`;
-  const exclude = excludeIds.length ? `AND id NOT IN (${idList(excludeIds)})` : "";
+  const preds = [`${dist} <= ${num(meters)}`];
+  if (excludeIds.length) preds.push(`id NOT IN (${idList(excludeIds)})`);
+  const kp = kindPredicate(kinds);
+  if (kp) preds.push(kp);
   return `SELECT ${geojsonCols()}
           FROM features
-          WHERE ${dist} <= ${num(meters)} ${exclude}
+          WHERE ${preds.join(" AND ")}
           ORDER BY ${dist}`;
 }
 
@@ -171,25 +191,25 @@ export function placesWithinSql(opts: {
 }
 
 /**
- * Nearest-edge distance (km) between two reference geometries, plus the centroid
- * coordinates of each so the caller can draw a connector line. Measured in metric
- * (EPSG:3857) with the cos(latitude) correction (midpoint latitude of the two
- * centroids), consistent with the buffer/nearby math. `geomA`/`geomB` come from
+ * Nearest-edge distance (km) between two reference geometries, plus the SHORTEST
+ * line between them (nearest point to nearest point) as GeoJSON, so the connector
+ * the caller draws matches the measured distance — a centroid-to-centroid line
+ * would mislead for lines/polygons. Distance is measured edge-to-edge in metric
+ * (EPSG:3857) with the cos(latitude) correction (connector midpoint latitude),
+ * consistent with the buffer/nearby math. `geomA`/`geomB` come from
  * refGeomFrom*Expr (already id/number-validated).
  */
 export function distanceBetweenSql(geomAExpr: string, geomBExpr: string): string {
   return `WITH a AS (SELECT ${geomAExpr} AS g),
                b AS (SELECT ${geomBExpr} AS g),
-               c AS (
-                 SELECT a.g AS ga, b.g AS gb,
-                        ST_Centroid(a.g) AS ca, ST_Centroid(b.g) AS cb
+               s AS (
+                 SELECT a.g AS ga, b.g AS gb, ST_ShortestLine(a.g, b.g) AS conn
                  FROM a, b
                )
           SELECT ST_Distance(${toMetric("ga")}, ${toMetric("gb")})
-                   * ${cosLat("(ST_Y(ca) + ST_Y(cb)) / 2")} / 1000 AS dist_km,
-                 ST_X(ca) AS ax, ST_Y(ca) AS ay,
-                 ST_X(cb) AS bx, ST_Y(cb) AS by
-          FROM c`;
+                   * ${cosLat("ST_Y(ST_Centroid(conn))")} / 1000 AS dist_km,
+                 ST_AsGeoJSON(conn) AS line
+          FROM s`;
 }
 
 /** Transform a 4326 geometry expression into EPSG:3857 (metric) for distance math. */
@@ -208,20 +228,30 @@ export function nearestNeighborsSql(
   lat: number,
   k: number,
   excludeIds: readonly number[] = [],
+  kinds?: readonly string[],
 ): string {
   const dist = `ST_Distance_Sphere(ST_Centroid(geom), ST_Point(${num(lng)}, ${num(lat)}))`;
-  const exclude = excludeIds.length ? `WHERE id NOT IN (${idList(excludeIds)})` : "";
+  const preds: string[] = [];
+  if (excludeIds.length) preds.push(`id NOT IN (${idList(excludeIds)})`);
+  const kp = kindPredicate(kinds);
+  if (kp) preds.push(kp);
+  const where = preds.length ? `WHERE ${preds.join(" AND ")}` : "";
   return `SELECT ${geojsonCols()}, ${dist} AS dist_m
-          FROM features ${exclude}
+          FROM features ${where}
           ORDER BY dist_m
           LIMIT ${num(k)}`;
 }
 
 /** Point features contained within any of the given polygon ids. */
-export function pointInPolygonSql(polygonIds: readonly number[]): string {
+export function pointInPolygonSql(
+  polygonIds: readonly number[],
+  kinds?: readonly string[],
+): string {
+  const kp = kindPredicate(kinds, "f");
+  const visible = kp ? `AND ${kp}` : "";
   return `SELECT ${geojsonCols("f")}
           FROM features f
-          WHERE f.kind IN ('Point', 'MultiPoint')
+          WHERE f.kind IN ('Point', 'MultiPoint') ${visible}
             AND EXISTS (
               SELECT 1 FROM features p
               WHERE p.id IN (${idList(polygonIds)})

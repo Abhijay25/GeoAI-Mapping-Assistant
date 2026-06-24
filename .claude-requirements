@@ -184,6 +184,51 @@ Deferred to next round (bug-class): #5 ollama prompt-template mismatch, #11 part
 containment (ST_Intersects vs ST_Contains), #12 contains-without-buffer, #13 per-feature radius
 bleak (one feature got summed radius), #14 sub-0.25km buffers return nothing.
 
+## Phase 2d — resolution, units, nearby UX (live qwen feedback)
+
+- **Dynamic abbreviation resolution** (operations.resolveFeatureQuery): removed the hardcoded
+  Singapore `NAME_ABBREVIATIONS` map. Resolution is now name-fragment match → acronym match
+  (`matchFeaturesByAcronym` computes each DuckDB feature name's initials and compares). So "USS"
+  resolves to "Universal Studios Singapore" ONLY if that name is in the loaded data — no static
+  dictionary to drift from an arbitrary uploaded GeoJSON and mislead the model. Partial/full
+  names unchanged.
+- **Deterministic unit conversion** (llm/tools.ts + prompt.ts + mock-model.ts): qwen mis-converted
+  units ("buffer 5240 m" → 0.524 km, i.e. ÷10000). The model no longer does the math — radius
+  tools take `radius` (value as stated) + `unit` ("km"|"m", default km); `toKm()` converts at the
+  tool boundary. Operations stay km internally. Applied to within-distance, buffer, real-world-places.
+- **Nearby places UX** (operations.findNearbyPlaces/toNearbyFC + chat-panel + map-view):
+  - OSM `tags` now carried into nearby feature properties (parseOsmTags).
+  - Clicking an OSM pin opens a maplibre `Popup` (name / categories derived from tags via
+    CATEGORY_TAG_KEYS+humanizeTag / lat,lng). Popup cleared when `result` changes (render-phase
+    state adjust, not an effect).
+  - Nearby results are excluded from the chat list (kind!=="nearby"); summary is now just
+    "The N nearest <category> have been located on the map." (area variant similar).
+  - Reference/"middle pin" for nearby is the resolved DuckDB feature (assumes a GeoJSON is loaded);
+    no change needed — resolveRef already prefers featureName/selection over coords.
+
+## Phase 2e — geometry-type filtering (display + query scope)
+
+Problem: "nearest point feature to MBS" returned a polygon (nearest tool had no type filter).
+Decision: one geometry-type filter mechanism, two sources, applied at the DuckDB query level so
+hidden types are invisible to the model (user's rule: prompts only act on what's displayed).
+- **lib/geo/geometry-filter.ts** (new): logical `GeometryClass` (point/line/polygon) → concrete
+  `kind` literals (Point+MultiPoint, etc.). `classesToKinds` (none/all = no filter), `intersectKinds`,
+  `kindsForClass`, `geometryClassOf`. This is the ONLY allowlist of geometry literals that reach SQL.
+- **sql.ts `kindPredicate(kinds, alias)`**: `kind IN ('Point',…)` / null / `FALSE` (empty = impossible
+  combo → no rows). Threaded into withinDistanceSql, nearestNeighborsSql, pointInPolygonSql.
+- **operations.ts**: optional `kinds` on withinDistance, nearestNeighbors, pointsInPolygon,
+  resolveFeatureQuery + the name/acronym match helpers + findFeatureIdsByName (so resolving a name
+  only finds visible features). All optional → existing tests unaffected (default = no filter).
+- **UI (Request 2)**: components/geometry-filter.tsx — top-left multi-select Points/Lines/Polygons
+  buttons. page.tsx holds `activeClasses`, filters the displayed dataset (client-side) AND prunes
+  visibleSelectedIds, and sends `visibleClasses` in the chat body. chat route validates via
+  isGeometryClass (allowlist) → buildTools(selectedIds, classes) → scopes every dataset query.
+  Multi-select chosen (DuckDB `kind IN (...)` makes 2-of-3 free; strictly more capable than exclusive).
+- **Prompt-driven (Request 1)**: find_nearest_features gains an optional `geometryType` arg the model
+  sets from "nearest POINT feature"/"closest polygon"; intersected with the visible-class filter.
+- Semantics: visible filter is authoritative; a prompt type just narrows within it. Contradiction
+  (Points-only visible + polygon request) → empty intersection → no rows (honest).
+
 ## Open questions / TODO
 - Confirm AI SDK v6 tool-calling + useChat API via context7 before wiring chat.
 - Decide buffer implementation (ST_Transform to metric CRS vs cos-lat degree approx) after

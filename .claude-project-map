@@ -10,6 +10,8 @@ Keep this current. Avoids re-exploring the repo each task.
                               bufferIndex) + dataset/result/selection layers; click-select
 - components/chat-panel.tsx — chat UI via @ai-sdk/react useChat; sends selection + datasetId
 - components/upload-dropzone.tsx — drag/drop GeoJSON -> POST /api/dataset
+- components/geometry-filter.tsx — top-left map overlay: Points/Lines/Polygons toggle buttons
+                              (multi-select; drives both display + the server-side query scope)
 
 ## API routes (app/api/) — Node runtime, server-only
 - app/api/chat/route.ts     — AI SDK streamText + tools; tools call lib/geo/operations
@@ -27,6 +29,9 @@ Keep this current. Avoids re-exploring the repo each task.
                             + resolveRefMetaFromIdsSql (centroid/area/cover_m for area-vs-point
                             dispatch) + refGeomFrom{Ids,Point}Expr
 - lib/geo/bbox.ts         — bbox compute + DeckGL fitBounds helpers
+- lib/geo/geometry-filter.ts — logical GeometryClass (point/line/polygon) <-> DuckDB `kind`
+                            literals; classesToKinds/intersectKinds/kindPredicate feed SQL.
+                            Single allowlist source; only place geometry literals reach SQL
 
 ## LLM (lib/llm/)
 - lib/llm/model.ts        — env-driven provider (ollama | openai | mock)

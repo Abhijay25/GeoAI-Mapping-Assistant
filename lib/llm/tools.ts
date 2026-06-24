@@ -10,6 +10,12 @@ import {
   withinDistance,
   type Reference,
 } from "@/lib/geo/operations";
+import {
+  classesToKinds,
+  intersectKinds,
+  kindsForClass,
+  type GeometryClass,
+} from "@/lib/geo/geometry-filter";
 import { getDatasetSummary } from "@/lib/geo/duckdb";
 
 /**
@@ -32,11 +38,21 @@ async function coordsArePlausible(lng: number, lat: number): Promise<boolean> {
   );
 }
 
+/** Convert a user-supplied distance to kilometers (the operation boundary unit). */
+function toKm(radius: number, unit: "km" | "m"): number {
+  return unit === "m" ? radius / 1000 : radius;
+}
+
 /**
  * Build the tool set for one request, closing over the current selection so
  * "this/these/selected" resolve without the model having to pass ids.
+ *
+ * `visibleClasses` is the active map filter (Points/Lines/Polygons buttons). When
+ * set, it scopes EVERY dataset query and name lookup to those geometry kinds, so a
+ * hidden type is invisible to the model — querying it simply finds nothing.
  */
-export function buildTools(selectedIds: number[]) {
+export function buildTools(selectedIds: number[], visibleClasses: GeometryClass[] = []) {
+  const visibleKinds = classesToKinds(visibleClasses);
   /** Resolve a reference from optional ids/name/coords, else the current selection. */
   async function resolveRef(args: {
     featureIds?: number[];
@@ -52,7 +68,7 @@ export function buildTools(selectedIds: number[]) {
     if (args.featureName) {
       // Resolve the phrase the user typed: expand abbreviations, match by name
       // fragment, fall back to acronyms, and ask to disambiguate if too broad.
-      const r = await resolveFeatureQuery(args.featureName);
+      const r = await resolveFeatureQuery(args.featureName, visibleKinds);
       if (r.status === "none") {
         throw new Error(`No feature matching "${args.featureName}" was found.`);
       }
@@ -99,43 +115,70 @@ export function buildTools(selectedIds: number[]) {
     lat: z.coerce.number().optional().describe("Latitude of an explicit reference point."),
   };
 
+  // Distance is given as the user stated it (value + unit); we convert to km
+  // server-side so the weak local model never does the arithmetic (it gets unit
+  // conversions wrong, e.g. turning "5240 m" into 0.524 km).
+  const radiusFields = {
+    radius: z.coerce
+      .number()
+      .positive()
+      .describe("The distance value exactly as the user gave it — do NOT convert units."),
+    unit: z
+      .enum(["km", "m"])
+      .default("km")
+      .describe("Unit of `radius`: 'm' for meters, 'km' for kilometers, matching the user."),
+  };
+
   return {
     find_features_within_distance: tool({
       description:
         "Find all dataset features within a given distance (in kilometers) of a place. " +
         "Give the place name in featureName, or omit it to use the current selection.",
       inputSchema: z.object({
-        radiusKm: z.coerce.number().positive().describe("Search radius in kilometers."),
+        ...radiusFields,
         ...locationFields,
       }),
-      execute: async ({ radiusKm, ...loc }) =>
-        withinDistance(await resolveRef(loc), radiusKm),
+      execute: async ({ radius, unit, ...loc }) =>
+        withinDistance(await resolveRef(loc), toKm(radius, unit), visibleKinds),
     }),
 
     create_buffer: tool({
       description:
         "Draw a buffer ring of a given radius (in kilometers) around ONE place/feature. " +
         "For different radii on different features, call this once per feature with that " +
-        "feature's name in featureName (or its id in featureIds) and its own radiusKm.",
+        "feature's name in featureName (or its id in featureIds) and its own radius/unit.",
       inputSchema: z.object({
-        radiusKm: z.coerce.number().positive().describe("Buffer radius in kilometers."),
+        ...radiusFields,
         ...locationFields,
       }),
-      execute: async ({ radiusKm, ...loc }) =>
-        bufferFeatures(await resolveRef(loc), radiusKm),
+      execute: async ({ radius, unit, ...loc }) =>
+        bufferFeatures(await resolveRef(loc), toKm(radius, unit)),
     }),
 
     find_nearest_features: tool({
       description:
         "Find the K nearest DATASET features to a place. Give the place in featureName, or " +
-        "omit it to use the current selection. NOT for measuring distance between two named " +
-        "features — use measure_distance_between_features for that.",
+        "omit it to use the current selection. If the user asks for a specific kind of feature " +
+        "(e.g. 'nearest POINT feature', 'closest polygon'), set geometryType. NOT for measuring " +
+        "distance between two named features — use measure_distance_between_features for that.",
       inputSchema: z.object({
         k: z.coerce.number().int().positive().describe("How many nearest features to return."),
+        geometryType: z
+          .enum(["point", "line", "polygon"])
+          .optional()
+          .describe(
+            "Restrict results to this geometry kind, only if the user named one " +
+              "(point/line/polygon). Omit to consider all kinds.",
+          ),
         ...locationFields,
       }),
-      execute: async ({ k, ...loc }) =>
-        nearestNeighbors(await resolveRef(loc), k),
+      execute: async ({ k, geometryType, ...loc }) => {
+        const kinds = intersectKinds(
+          visibleKinds,
+          geometryType ? kindsForClass(geometryType) : undefined,
+        );
+        return nearestNeighbors(await resolveRef(loc), k, kinds);
+      },
     }),
 
     measure_distance_between_features: tool({
@@ -175,15 +218,24 @@ export function buildTools(selectedIds: number[]) {
           .positive()
           .default(5)
           .describe("How many places to return (default 5)."),
-        radiusKm: z.coerce
+        radius: z.coerce
           .number()
           .positive()
           .optional()
-          .describe("Search radius bound in kilometers (default 10)."),
+          .describe("Search radius bound, value as the user gave it (default 10 km)."),
+        unit: z
+          .enum(["km", "m"])
+          .default("km")
+          .describe("Unit of `radius`: 'm' or 'km', matching the user."),
         ...locationFields,
       }),
-      execute: async ({ category, k, radiusKm, ...loc }) =>
-        findNearbyPlaces(await resolveRef(loc), category, k, radiusKm ?? 10),
+      execute: async ({ category, k, radius, unit, ...loc }) =>
+        findNearbyPlaces(
+          await resolveRef(loc),
+          category,
+          k,
+          radius != null ? toKm(radius, unit) : 10,
+        ),
     }),
 
     find_points_inside_area: tool({
@@ -199,7 +251,7 @@ export function buildTools(selectedIds: number[]) {
         if (ref.kind !== "features") {
           throw new Error("Select a polygon (or name one) to test points against.");
         }
-        return pointsInPolygon(ref.ids);
+        return pointsInPolygon(ref.ids, visibleKinds);
       },
     }),
   };

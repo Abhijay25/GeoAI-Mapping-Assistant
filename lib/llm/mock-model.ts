@@ -68,9 +68,13 @@ const NUM = /(\d+(?:\.\d+)?)/g;
 /** Decide the tool + args for a user prompt (the "model" judgement, encoded). */
 export function routeToTool(text: string): ToolPlan {
   const t = text.toLowerCase();
-  const km = (() => {
-    const m = t.match(/(\d+(?:\.\d+)?)\s*(?:km|kilometers?|kilometres?)/);
-    return m ? Number(m[1]) : undefined;
+  // Distance value + unit as the user stated it; the tools convert to km.
+  const distance = (() => {
+    const km = t.match(/(\d+(?:\.\d+)?)\s*(?:km|kilometers?|kilometres?)\b/);
+    if (km) return { radius: Number(km[1]), unit: "km" as const };
+    const m = t.match(/(\d+(?:\.\d+)?)\s*(?:m|meters?|metres?)\b/);
+    if (m) return { radius: Number(m[1]), unit: "m" as const };
+    return undefined;
   })();
   // Explicit coordinates, if the user stated them (a real model would pass these).
   const coords = (() => {
@@ -78,8 +82,11 @@ export function routeToTool(text: string): ToolPlan {
     const lat = t.match(/(?:lat(?:itude)?)\s*[:=]?\s*(-?\d+(?:\.\d+)?)/);
     return lng && lat ? { lng: Number(lng[1]), lat: Number(lat[1]) } : undefined;
   })();
-  // Strip the km value so it isn't mistaken for k/coords below.
-  const cleaned = t.replace(/-?\d+(?:\.\d+)?\s*(?:km|kilometers?|kilometres?)/g, " ");
+  // Strip the distance value so it isn't mistaken for k/coords below.
+  const cleaned = t.replace(
+    /-?\d+(?:\.\d+)?\s*(?:km|kilometers?|kilometres?|m|meters?|metres?)\b/g,
+    " ",
+  );
   const nums = [...cleaned.matchAll(NUM)].map((m) => Number(m[1]));
   const firstInt = nums.find((n) => Number.isInteger(n) && n <= 50);
   const loc = coords ?? {};
@@ -98,12 +105,15 @@ export function routeToTool(text: string): ToolPlan {
     const k = firstInt ?? 5;
     return {
       toolName: "find_real_world_places",
-      input: { category, k, ...(km ? { radiusKm: km } : {}), ...loc },
+      input: { category, k, ...(distance ?? {}), ...loc },
     };
   }
 
   if (/buffer/.test(t)) {
-    return { toolName: "create_buffer", input: { radiusKm: km ?? firstInt ?? 5, ...loc } };
+    return {
+      toolName: "create_buffer",
+      input: { radius: distance?.radius ?? firstInt ?? 5, unit: distance?.unit ?? "km", ...loc },
+    };
   }
 
   if (/distance between/.test(t)) {
@@ -119,7 +129,10 @@ export function routeToTool(text: string): ToolPlan {
   }
 
   // Default: features within a radius.
-  return { toolName: "find_features_within_distance", input: { radiusKm: km ?? firstInt ?? 5, ...loc } };
+  return {
+    toolName: "find_features_within_distance",
+    input: { radius: distance?.radius ?? firstInt ?? 5, unit: distance?.unit ?? "km", ...loc },
+  };
 }
 
 function buildChunks(prompt: LanguageModelV3Prompt): LanguageModelV3StreamPart[] {
